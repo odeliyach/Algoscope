@@ -92,13 +92,13 @@ AlgoScope is a live dashboard that catches them anyway. It ingests posts from th
 
 ## Model — AlgoShield
 
-The classifier powering AlgoScope is **AlgoShield**, a DistilBERT model fine-tuned on the [MADOC dataset](https://arxiv.org/abs/2306.01976) (Multimodal Algospeak Detection and Offensive Content). It was trained and evaluated separately — full training code, dataset preprocessing, and evaluation notebooks are in the [AlgoShield repository](https://huggingface.co/odeliyach/AlgoShield-Algospeak-Detection).
+The classifier powering AlgoScope is **AlgoShield**, a DistilBERT model fine-tuned on the [MADOC dataset](https://arxiv.org/abs/2501.12886) (Multi-Platform Aggregated Dataset of Online Communities). It was trained and evaluated separately — full training code, dataset preprocessing, and evaluation notebooks are in the [AlgoShield repository](https://huggingface.co/odeliyach/AlgoShield-Algospeak-Detection).
 
 | Metric | Baseline DistilBERT | AlgoShield (fine-tuned) |
 |--------|---------------------|------------------------|
 | Precision | 70.3% | 61.2% |
 | Recall | 33.2% | **73.2% (+40 pts)** |
-| F1 | 49.0% | **66.7% (+17.7 pts)** |
+| F1 | 45.1% | **66.7% (+21.6 pts)** |
 
 The +40-point recall improvement comes at the cost of ~9 points of precision — a deliberate tradeoff. In content moderation, a false negative (missing a toxic post) causes real harm; a false positive just means a human reviews something innocent. The threshold slider in AlgoScope lets operators tune this tradeoff at deployment time without retraining.
 
