@@ -18,6 +18,7 @@ interface Props {
   setMinCooccurrence: (v: number) => void;
   toxicOnly: boolean;
   setToxicOnly: (v: boolean) => void;
+  threshold: number;
 }
 
 // ── Constants ──────────────────────────────────────────────────────────────────
@@ -223,12 +224,13 @@ function edgeColor(sourceRatio: number, targetRatio: number, weight: number): st
 
 // ── Inner graph component ─────────────────────────────────────────────────────
 function GraphCanvas({
-  minCooccurrence, toxicOnly, setMinCooccurrence, setToxicOnly,
+  minCooccurrence, toxicOnly, setMinCooccurrence, setToxicOnly, threshold,
 }: {
   minCooccurrence: number;
   toxicOnly: boolean;
   setMinCooccurrence: (v: number) => void;
   setToxicOnly: (v: boolean) => void;
+  threshold: number;
 }) {
   const [built, setBuilt] = useState(false);
   const [hoveredNode, setHoveredNode] = useState<string | null>(null);
@@ -247,7 +249,7 @@ function GraphCanvas({
     setLoading(true);
     setError(null);
     try {
-      const data = await apiGetGraphData(minCooccurrence, toxicOnly);
+      const data = await apiGetGraphData(minCooccurrence, toxicOnly, threshold);
       setNodes(data.nodes);
       setEdges(data.edges);
       setBuilt(true);
@@ -256,31 +258,24 @@ function GraphCanvas({
     } finally {
       setLoading(false);
     }
-  }, [minCooccurrence, toxicOnly]);
+  }, [minCooccurrence, toxicOnly, threshold]);
 
-  const visibleNodes = useMemo(() => {
-    return nodes.filter(n => {
-      if (toxicOnly && n.toxicRatio < 0.7) return false;
-      const edgeCount = edges.filter(
-        e => (e.source === n.id || e.target === n.id) && e.weight >= minCooccurrence
-      ).length;
-      return edgeCount > 0 || minCooccurrence <= 2;
-    });
-  }, [nodes, edges, toxicOnly, minCooccurrence]);
+  // The stored graph no longer matches the slider, so ask for a rebuild.
+  useEffect(() => {
+    setBuilt(false);
+    setNodes([]);
+    setEdges([]);
+  }, [threshold]);
 
-  const visibleEdges = useMemo(() => {
-    const nodeIds = new Set(visibleNodes.map(n => n.id));
-    return edges.filter(
-      e => e.weight >= minCooccurrence && nodeIds.has(e.source) && nodeIds.has(e.target)
-    );
-  }, [visibleNodes, edges, minCooccurrence]);
-
+  // WHY counts are in the key and not only ids: the simulation copies node data
+  // when the key changes. With ids alone, rebuilding after a new fetch could
+  // keep showing the old sizes and colors.
   const nodeKey = useMemo(
-    () => visibleNodes.map(n => n.id).sort().join(","),
-    [visibleNodes]
+    () => nodes.map(n => `${n.id}:${n.frequency}:${n.toxicRatio}`).sort().join(","),
+    [nodes]
   );
 
-  const positions = useForceSimulation(visibleNodes, visibleEdges, nodeKey);
+  const positions = useForceSimulation(nodes, edges, nodeKey);
 
   const posMap = useMemo(() => {
     const m: Record<string, { x: number; y: number }> = {};
@@ -290,9 +285,9 @@ function GraphCanvas({
 
   const nodeMap = useMemo(() => {
     const m: Record<string, GraphNode> = {};
-    for (const n of visibleNodes) m[n.id] = n;
+    for (const n of nodes) m[n.id] = n;
     return m;
-  }, [visibleNodes]);
+  }, [nodes]);
 
   return (
     <div style={{ padding: "1.2rem 1.4rem" }}>
@@ -415,7 +410,7 @@ function GraphCanvas({
       )}
 
       {/* Graph canvas */}
-      {!built ? (
+      {!built || nodes.length === 0 ? (
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
@@ -429,7 +424,9 @@ function GraphCanvas({
             fontSize: "0.85rem",
           }}
         >
-          Adjust settings above and click &quot;Build Graph&quot; to visualize word co-occurrences.
+          {built
+            ? "No words appear together often enough. Lower the minimum or fetch more posts."
+            : <>Adjust settings above and click &quot;Build Graph&quot; to visualize word co-occurrences.</>}
         </motion.div>
       ) : (
         <motion.div
@@ -460,7 +457,7 @@ function GraphCanvas({
             <rect width={W} height={H} fill="url(#grid)" opacity={0.5} />
 
             {/* Edges */}
-            {visibleEdges.map(e => {
+            {edges.map(e => {
               const s = posMap[e.source];
               const t = posMap[e.target];
               if (!s || !t) return null;
@@ -537,10 +534,10 @@ function GraphCanvas({
 
           {/* Hover tooltip */}
           {hoveredNode && (() => {
-            const n = visibleNodes.find(x => x.id === hoveredNode);
+            const n = nodes.find(x => x.id === hoveredNode);
             if (!n) return null;
             const color = nodeColor(n.toxicRatio);
-            const connections = visibleEdges.filter(
+            const connections = edges.filter(
               e => e.source === n.id || e.target === n.id
             ).length;
             return (
@@ -595,7 +592,7 @@ function GraphCanvas({
 }
 
 // ── Public component ───────────────────────────────────────────────────────────
-export function CoOccurrenceGraph({ minCooccurrence, setMinCooccurrence, toxicOnly, setToxicOnly }: Props) {
+export function CoOccurrenceGraph({ minCooccurrence, setMinCooccurrence, toxicOnly, setToxicOnly, threshold }: Props) {
   return (
     <GraphErrorBoundary>
       <GraphCanvas
@@ -603,6 +600,7 @@ export function CoOccurrenceGraph({ minCooccurrence, setMinCooccurrence, toxicOn
         setMinCooccurrence={setMinCooccurrence}
         toxicOnly={toxicOnly}
         setToxicOnly={setToxicOnly}
+        threshold={threshold}
       />
     </GraphErrorBoundary>
   );

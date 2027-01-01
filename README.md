@@ -84,7 +84,7 @@ The project has two phases. The ML core (`model.py`, `ingestion.py`, `database.p
                                                │
                           ┌────────────────────▼──────────────────────┐
                           │              database.py                  │
-                          │   SQLite · URI-keyed deduplication        │
+                          │   SQLite · text-keyed deduplication       │
                           └────────────────────┬──────────────────────┘
                                                │
                           ┌────────────────────▼──────────────────────┐

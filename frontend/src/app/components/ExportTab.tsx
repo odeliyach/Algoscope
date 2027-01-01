@@ -19,8 +19,11 @@ function downloadJSON(data: unknown, filename: string) {
 
 function downloadCSV(posts: Post[], filename: string) {
   const header = "id,text,score,label,query_term,created_at";
+  // WHY quote every field: custom terms are free text, so query_term can hold a
+  // comma too, and that would shift every column after it.
+  const quote = (v: unknown) => `"${String(v).replace(/"/g, '""')}"`;
   const rows = posts.map(p =>
-    [p.id, `"${p.text.replace(/"/g, '""')}"`, p.score, p.label, p.query_term, p.created_at].join(",")
+    [p.id, p.text, p.score, p.label, p.query_term, p.created_at].map(quote).join(",")
   );
   const blob = new Blob([[header, ...rows].join("\n")], { type: "text/csv" });
   const url = URL.createObjectURL(blob);
@@ -231,7 +234,7 @@ export function ExportTab({ posts }: Props) {
           downloadJSON({
             exported_at: new Date().toISOString(),
             total: posts.length,
-            toxic_rate: `${((toxicPosts.length / posts.length) * 100).toFixed(1)}%`,
+            toxic_rate: summaryData.toxic_rate,
             per_term: termStats,
           }, "algoscope-summary.json");
         }}

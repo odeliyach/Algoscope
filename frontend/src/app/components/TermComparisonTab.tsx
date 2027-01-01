@@ -1,15 +1,14 @@
 import { useState } from "react";
 import { motion } from "motion/react";
-import { Post, ALGOSPEAK_TERMS, nodeColor } from "./mockData";
+import { Post, matchesTerm, nodeColor } from "./mockData";
 
 interface Props {
   posts: Post[];
+  terms: string[];  // built-in terms plus any custom ones the user selected
 }
 
 function termStats(posts: Post[], term: string) {
-  const matched = posts.filter(p =>
-    p.query_term === term || p.text.toLowerCase().includes(term)
-  );
+  const matched = posts.filter(p => matchesTerm(p, term));
   if (!matched.length) return null;
   const scores = matched.map(p => p.score);
   const toxicN = matched.filter(p => p.label === "toxic").length;
@@ -33,9 +32,9 @@ function binPosts(posts: Post[]) {
   return bins;
 }
 
-export function TermComparisonTab({ posts }: Props) {
-  const [termA, setTermA] = useState(ALGOSPEAK_TERMS[0]);
-  const [termB, setTermB] = useState(ALGOSPEAK_TERMS[1]);
+export function TermComparisonTab({ posts, terms }: Props) {
+  const [termA, setTermA] = useState(terms[0]);
+  const [termB, setTermB] = useState(terms[1]);
   const [hovered, setHovered] = useState<{ binIdx: number; series: "a" | "b" } | null>(null);
 
   const sA = termStats(posts, termA);
@@ -78,7 +77,7 @@ export function TermComparisonTab({ posts }: Props) {
         >
           <div style={{ fontSize: "0.68rem", color: "#5a6080", marginBottom: 5 }}>Term A</div>
           <select value={termA} onChange={e => setTermA(e.target.value)} style={selectStyle}>
-            {ALGOSPEAK_TERMS.map(t => <option key={t} value={t}>{t}</option>)}
+            {terms.map(t => <option key={t} value={t}>{t}</option>)}
           </select>
         </motion.div>
         <motion.div
@@ -89,7 +88,7 @@ export function TermComparisonTab({ posts }: Props) {
         >
           <div style={{ fontSize: "0.68rem", color: "#5a6080", marginBottom: 5 }}>Term B</div>
           <select value={termB} onChange={e => setTermB(e.target.value)} style={selectStyle}>
-            {ALGOSPEAK_TERMS.map(t => <option key={t} value={t}>{t}</option>)}
+            {terms.map(t => <option key={t} value={t}>{t}</option>)}
           </select>
         </motion.div>
       </div>

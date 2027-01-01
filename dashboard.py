@@ -23,6 +23,7 @@ load_dotenv()
 # Singleton classifier — loads once, survives all reruns.
 # DistilBERT takes ~2s to load; without this every button click reloads it.
 classifier = ToxicityClassifier()
+classifier._load_model()  # no-op once the shared instance is loaded
 
 
 def _parse_dt(ts_str) -> datetime | None:
@@ -366,22 +367,20 @@ def main() -> None:
             t1 = time.time()
             # WHY predict_batch: one forward pass for all posts — ~50x faster
             # than looping predict() on CPU (measured: 0.36s vs ~18s for 50 posts).
-            predictions = classifier.predict_batch(posts)
+            predictions = classifier.predict_batch([post.text for post in posts])
             infer_time = time.time() - t1
 
             # WHY store created_at and query_term in session_state:
             # trend alerts and export both need these fields. Without created_at,
             # all datetime comparisons return None and alerts never fire.
             batch_ts = datetime.utcnow().isoformat()
-            for text, pred in zip(posts, predictions):
+            for (text, post_ts, matched_term), pred in zip(posts, predictions):
                 score = float(pred.get("score", 0.0) or 0.0)
                 label = "toxic" if score >= threshold else "non-toxic"
-                # Identify which query term matched this post
-                matched_term = next(
-                    (t for t in (selected_queries or []) if t and t in text.lower()),
-                    selected_queries[0] if selected_queries else ""
+                save_post(
+                    text=text, label=label, score=score, platform="bluesky",
+                    query_term=matched_term, created_at=post_ts,
                 )
-                save_post(text=text, label=label, score=score, platform="bluesky")
                 st.session_state.analyzed_results.append({
                     "text": text,
                     "label": label,

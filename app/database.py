@@ -11,6 +11,7 @@ completely unaware of how data is stored.
 import logging
 import os
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,24 @@ DB_PATH = os.environ.get(
 )
 
 _db_initialized = False
+
+
+def _to_utc_iso(value: str | None) -> str:
+    """
+    Normalize a timestamp to UTC ISO 8601 with a trailing "Z".
+
+    WHY the explicit "Z": JavaScript reads a timestamp without a timezone as
+    the viewer's LOCAL time, so the charts were shifted by the UTC offset.
+    Naive values here come from SQLite's CURRENT_TIMESTAMP, which is UTC.
+    Missing or malformed values (Bluesky clients set their own) become "now".
+    """
+    try:
+        dt = datetime.fromisoformat(value or "")
+    except ValueError:
+        dt = datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _get_connection() -> sqlite3.Connection:
@@ -52,6 +71,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE posts ADD COLUMN query_term TEXT NOT NULL DEFAULT ''")
         except sqlite3.OperationalError:
             pass
+        # WHY an index: save_post() looks every post up by text.
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_text ON posts (text)")
         conn.commit()
 
 
@@ -69,32 +90,56 @@ def save_post(
     score: float,
     platform: str,
     query_term: str = "",
-) -> None:
-    """Insert a classified post into the posts table."""
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """
+    Insert a classified post, or update it if the same text is already stored.
+    Returns the stored row.
+
+    WHY update instead of insert: fetching the same terms twice returns mostly
+    the same posts. Inserting them again counted one post many times in the
+    toxic rate and the graph. Matching on text is the same rule the fetch step
+    uses to drop duplicates within one batch.
+    """
     _ensure_init()
     with _get_connection() as conn:
-        conn.execute(
-            "INSERT INTO posts (text, label, score, platform, query_term) VALUES (?, ?, ?, ?, ?)",
-            (text, label, score, platform, query_term),
-        )
+        existing = conn.execute("SELECT id FROM posts WHERE text = ?", (text,)).fetchone()
+        if existing:
+            post_id = existing["id"]
+            conn.execute(
+                "UPDATE posts SET label = ?, score = ? WHERE id = ?", (label, score, post_id)
+            )
+        else:
+            post_id = conn.execute(
+                "INSERT INTO posts (text, label, score, platform, query_term, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (text, label, score, platform, query_term, _to_utc_iso(created_at)),
+            ).lastrowid
         conn.commit()
+        row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+    return {**dict(row), "created_at": _to_utc_iso(row["created_at"])}
 
 
 def get_recent_posts(limit: int = 100) -> list[dict[str, Any]]:
-    """Return the most recent posts as a list of dicts, newest first."""
+    """
+    Return the most recently analyzed posts as a list of dicts, newest first.
+
+    WHY order by id: created_at is when the author wrote the post, so an old
+    post found by today's search would otherwise sink below yesterday's batch.
+    """
     _ensure_init()
     with _get_connection() as conn:
         cursor = conn.execute(
             """
             SELECT id, text, label, score, platform, query_term, created_at
             FROM posts
-            ORDER BY created_at DESC
+            ORDER BY id DESC
             LIMIT ?
             """,
             (limit,),
         )
         rows = cursor.fetchall()
-    return [dict(row) for row in rows]
+    return [{**dict(row), "created_at": _to_utc_iso(row["created_at"])} for row in rows]
 
 
 def get_post_count() -> int:
@@ -133,7 +178,7 @@ def seed_if_empty() -> None:
         from app.model import ToxicityClassifier
 
         classifier = ToxicityClassifier()
-        if classifier._pipeline is None:
+        if not classifier.is_ready:
             logger.warning("seed_if_empty: classifier not ready, skipping seed")
             return
 
@@ -143,20 +188,19 @@ def seed_if_empty() -> None:
             logger.warning("seed_if_empty: no posts returned from Bluesky")
             return
 
-        texts = [t for t, _ in posts]
-        timestamps = [ts for _, ts in posts]
-        predictions = classifier.predict_batch(texts)
+        predictions = classifier.predict_batch([post.text for post in posts])
 
-        for text, ts, pred in zip(texts, timestamps, predictions):
-            score = float(pred.get("score", 0.0) or 0.0)
-            label = "toxic" if score >= 0.70 else "non-toxic"
-            matched = next(
-                (q for q in seed_queries if q and q.lower() in text.lower()),
-                seed_queries[0],
+        for post, pred in zip(posts, predictions):
+            save_post(
+                text=post.text,
+                label="toxic" if pred["score"] >= 0.70 else "non-toxic",
+                score=pred["score"],
+                platform="bluesky",
+                query_term=post.query,
+                created_at=post.created_at,
             )
-            save_post(text=text, label=label, score=score, platform="bluesky", query_term=matched)
 
-        logger.info("seed_if_empty: seeded %d posts", len(texts))
+        logger.info("seed_if_empty: seeded %d posts", len(predictions))
     except Exception as exc:
         # WHY catch-all: Bluesky credentials may not be set, the network may
         # be unavailable, or the model may not have loaded. The app must start

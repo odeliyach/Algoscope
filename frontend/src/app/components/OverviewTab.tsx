@@ -240,28 +240,25 @@ function CustomAreaChart({ data }: { data: { hour: string; value: number | null 
   const PAD = { top: 12, right: 12, bottom: 28, left: 36 };
   const inner = { w: W - PAD.left - PAD.right, h: H - PAD.top - PAD.bottom };
 
-  // Fill null with 0 so the line is always continuous
-  const filled = data.map(d => ({ ...d, value: d.value ?? 0 }));
+  // WHY a fixed 0-1 scale: the axis labels are fixed at 0 to 1. Scaling the line
+  // to the data's own maximum always drew the highest hour at 1.0.
+  const toX = (i: number) => PAD.left + (i / (data.length - 1)) * inner.w;
+  const toY = (v: number) => PAD.top + inner.h - v * inner.h;
 
-  const vals = filled.map(d => d.value) as number[];
-  const minV = 0;
-  const maxV = Math.max(...vals, 0.01);
-  const rangeV = maxV - minV || 0.001;
+  // WHY skip empty hours: drawing them as 0 made "no posts" look like
+  // "no toxicity". The line now connects only hours that have data.
+  const points = data.flatMap((d, i) => (d.value === null ? [] : [{ x: toX(i), y: toY(d.value) }]));
 
   const [tooltip, setTooltip] = useState<{ x: number; y: number; hour: string; val: number } | null>(null);
 
-  const toX = (i: number) => PAD.left + (i / (filled.length - 1)) * inner.w;
-  const toY = (v: number) => PAD.top + inner.h - ((v - minV) / rangeV) * inner.h;
+  const linePath = points.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x},${p.y}`).join(" ");
 
-  const linePath = filled.map((d, i) => {
-    const x = toX(i); const y = toY(d.value);
-    return `${i === 0 ? "M" : "L"} ${x},${y}`;
-  }).join(" ");
-
-  const areaPath = `${linePath} L ${toX(filled.length - 1)},${PAD.top + inner.h} L ${toX(0)},${PAD.top + inner.h} Z`;
+  const areaPath = points.length
+    ? `${linePath} L ${points[points.length - 1].x},${PAD.top + inner.h} L ${points[0].x},${PAD.top + inner.h} Z`
+    : "";
 
   const yTicks = [0, 0.25, 0.5, 0.75, 1.0];
-  const xLabels = filled.filter((_, i) => i % 4 === 0);
+  const xLabels = data.filter((_, i) => i % 4 === 0);
 
   return (
     <div ref={containerRef} style={{ position: "relative", width: "100%" }}>
@@ -289,14 +286,14 @@ function CustomAreaChart({ data }: { data: { hour: string; value: number | null 
           return (
             <g key={`grid-y-${t}`}>
               <line x1={PAD.left} y1={y} x2={PAD.left + inner.w} y2={y} stroke="#1e2540" strokeDasharray="4 4" strokeOpacity={0.7} />
-              <text x={PAD.left - 6} y={y + 4} textAnchor="end" fill="#3a4060" fontSize={9}>{t.toFixed(1)}</text>
+              <text x={PAD.left - 6} y={y + 4} textAnchor="end" fill="#3a4060" fontSize={9}>{t.toFixed(2)}</text>
             </g>
           );
         })}
 
         {/* X labels */}
         {xLabels.map(d => {
-          const i = filled.indexOf(d);
+          const i = data.indexOf(d);
           return (
             <text key={`xlabel-${d.hour}`} x={toX(i)} y={H - 6} textAnchor="middle" fill="#3a4060" fontSize={9}>{d.hour}</text>
           );
@@ -310,7 +307,7 @@ function CustomAreaChart({ data }: { data: { hour: string; value: number | null 
 
         {/* Interactive dots — only at hours with real data */}
         {data.map((d, i) => {
-          if (d.value === null || d.value === 0) return null;
+          if (d.value === null) return null;
           const x = toX(i); const y = toY(d.value);
           const c = d.value >= 0.7 ? "#ff4b4b" : d.value >= 0.4 ? "#ff8c42" : "#2ecc71";
           return (
@@ -489,7 +486,8 @@ export function OverviewTab({ posts, batchPosts, selectedTerms, justFetched, tot
   const timeData = useMemo(() => {
     const buckets: Record<number, { sum: number; count: number }> = {};
     for (const p of posts) {
-      const h = new Date(p.created_at).getUTCHours();
+      // Local time, the same as the heatmap below.
+      const h = new Date(p.created_at).getHours();
       if (!buckets[h]) buckets[h] = { sum: 0, count: 0 };
       buckets[h].sum += p.score;
       buckets[h].count += 1;

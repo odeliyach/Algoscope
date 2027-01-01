@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useMemo } from "react";
 // AlgoScope dashboard — v2 (custom charts, no Recharts)
 import { motion, AnimatePresence } from "motion/react";
 import { Header } from "./components/Header";
@@ -21,6 +21,16 @@ import {
 // We fetch real posts from the backend in the useEffect below. Starting with
 // an empty array avoids a flash of mock data before real data arrives.
 const EMPTY_POSTS: Post[] = [];
+
+// Matches the largest limit GET /posts accepts, so the Overview, Term
+// Comparison and Export tabs all work on everything that is stored.
+const MAX_POSTS = 10000;
+
+// On a cold start the server is still loading the model and its first posts.
+const SEED_POLL_MS = 5000;
+const SEED_POLL_ATTEMPTS = 24; // two minutes
+
+const AUTO_REFRESH_MS = 60_000;
 
 const TABS = [
   { id: "overview",   label: "Overview" },
@@ -47,9 +57,8 @@ export default function App() {
   const [justFetched, setJustFetched] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
   // WHY separate counter instead of allPosts.length:
-  // allPosts is capped at 500 and deduplicates by id, so it can go DOWN
-  // when new posts replace old ones. totalAnalyzed is a monotonically
-  // increasing sum — the true count of posts ever processed this session.
+  // allPosts is capped at MAX_POSTS. totalAnalyzed is the row count reported by
+  // the database, so it stays correct past that cap.
   const [totalAnalyzed, setTotalAnalyzed] = useState(0);
 
   // Graph controls
@@ -62,37 +71,40 @@ export default function App() {
   // server already has (either seeded posts from cold start, or posts from
   // previous sessions). This replaces the old `generateMockPosts()` call.
   //
-  // WHY fallback to mock data on error:
-  // If the backend is unavailable (local dev without FastAPI running), we fall
-  // back to mock data so the UI is still usable. This is dev-only behaviour;
-  // in production the frontend and backend are served from the same process.
+  // WHY poll while empty: after a restart the server needs a minute to load the
+  // model and its first posts. Generated posts used to fill that gap, which
+  // made invented numbers look like live data.
+  //
+  // WHY sample data only in development: it keeps the UI usable without FastAPI
+  // running. `import.meta.env.DEV` is false in the production build.
   useEffect(() => {
     let cancelled = false;
     async function loadInitial() {
-      try {
-        const posts = await apiFetchPosts(200);
-        if (cancelled) return;
-        if (posts.length > 0) {
-          setAllPosts(posts);
-          setBatchPosts(posts.slice(0, 25));
-          // WHY set totalAnalyzed from DB count on mount:
-          // The counter starts at 0 but the DB already has posts from previous
-          // sessions. Without this, the display jumps DOWN from 200 (DB load)
-          // to 25 (first fetch) because totalAnalyzed || totalPosts picks
-          // totalPosts on load, then switches to the smaller totalAnalyzed.
-          setTotalAnalyzed(posts.length);
-        } else {
-          // Backend is healthy but DB is empty — show mock data as a placeholder
-          const mock = generateMockPosts(ALGOSPEAK_TERMS.slice(0, 4), 30);
-          setAllPosts(mock);
-          setBatchPosts(mock.slice(0, 25));
+      for (let attempt = 0; attempt < SEED_POLL_ATTEMPTS && !cancelled; attempt++) {
+        try {
+          const { posts, total } = await apiFetchPosts(MAX_POSTS);
+          if (cancelled) return;
+          if (posts.length > 0) {
+            // Keep what is there if the user already fetched while we waited.
+            setAllPosts(prev => (prev.length ? prev : posts));
+            setBatchPosts(prev => (prev.length ? prev : posts.slice(0, 25)));
+            setTotalAnalyzed(total);
+            return;
+          }
+        } catch {
+          if (cancelled) return;
+          if (import.meta.env.DEV) {
+            const mock = generateMockPosts(ALGOSPEAK_TERMS.slice(0, 4), 30);
+            setAllPosts(mock);
+            setBatchPosts(mock.slice(0, 25));
+            setTotalAnalyzed(mock.length);
+            setFetchError("Backend not reachable, showing sample data");
+          } else {
+            setFetchError("Could not reach the server");
+          }
+          return;
         }
-      } catch {
-        if (cancelled) return;
-        // Backend unreachable — fall back to mock data for dev/offline use
-        const mock = generateMockPosts(ALGOSPEAK_TERMS.slice(0, 4), 30);
-        setAllPosts(mock);
-        setBatchPosts(mock.slice(0, 25));
+        await new Promise(resolve => setTimeout(resolve, SEED_POLL_MS));
       }
     }
     loadInitial();
@@ -122,9 +134,12 @@ export default function App() {
 
       setBatchPosts(newBatch);
       setAllPosts(prev => {
+        // Real database ids, so a post fetched twice replaces its older copy.
         const idSet = new Set(newBatch.map(p => String(p.id)));
-        const filtered = prev.filter(p => !idSet.has(String(p.id)));
-        return [...newBatch, ...filtered].slice(0, 500);
+        const filtered = prev.filter(
+          p => !idSet.has(String(p.id)) && !String(p.id).startsWith("mock-")
+        );
+        return [...newBatch, ...filtered].slice(0, MAX_POSTS);
       });
       // WHY fetch total from DB instead of computing locally:
       // Any local computation (trulyNew, c => c + n) suffers from stale
@@ -138,20 +153,50 @@ export default function App() {
       setJustFetched(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Fetch failed";
+      // WHY keep the current data: this used to mix generated posts into the
+      // real ones, so invented scores ended up in the charts and the export.
       setFetchError(msg);
-      // Fallback: generate mock data so the UI doesn't go blank
-      const mock = generateMockPosts(selectedTerms.length ? selectedTerms : ALGOSPEAK_TERMS, sampling);
-      setBatchPosts(mock);
-      setAllPosts(prev => [...mock, ...prev].slice(0, 500));
       setJustFetched(true);
     } finally {
       setFetching(false);
     }
   }, [selectedTerms, sampling, threshold]);
 
+  // ── Auto-refresh ────────────────────────────────────────────────────────────
+  // WHY setTimeout and not setInterval: the countdown restarts only after a
+  // fetch finishes, so a slow fetch can never overlap with the next one.
+  useEffect(() => {
+    if (!autoRefresh || fetching) return;
+    const timer = setTimeout(handleFetch, AUTO_REFRESH_MS);
+    return () => clearTimeout(timer);
+  }, [autoRefresh, fetching, handleFetch]);
+
+  // ── Apply the threshold ─────────────────────────────────────────────────────
+  // WHY derive labels here: the model only produces a score. Turning it into
+  // toxic / non-toxic is a policy choice, so moving the slider relabels every
+  // post at once without running the model again. Stored labels would mix
+  // whatever thresholds were active when each post was fetched.
+  const applyThreshold = useCallback(
+    (list: Post[]): Post[] =>
+      list.map(p => ({ ...p, label: p.score >= threshold ? "toxic" : "non-toxic" })),
+    [threshold],
+  );
+  const labeledPosts = useMemo(() => applyThreshold(allPosts), [allPosts, applyThreshold]);
+  const labeledBatch = useMemo(() => applyThreshold(batchPosts), [batchPosts, applyThreshold]);
+
+  const comparisonTerms = useMemo(
+    () => [...new Set([...ALGOSPEAK_TERMS, ...selectedTerms])],
+    [selectedTerms],
+  );
+
+  // WHY useCallback: SplashScreen restarts its timers when onDone changes, and
+  // an inline function is a new one on every render. Each data update while the
+  // splash was showing started the animation again from the beginning.
+  const hideSplash = useCallback(() => setShowSplash(false), []);
+
   return (
     <>
-      {showSplash && <SplashScreen onDone={() => setShowSplash(false)} />}
+      {showSplash && <SplashScreen onDone={hideSplash} />}
       <div
         style={{
           width: "100vw",
@@ -182,7 +227,7 @@ export default function App() {
             autoRefresh={autoRefresh}
             setAutoRefresh={setAutoRefresh}
             onFetch={handleFetch}
-            posts={allPosts}
+            posts={labeledPosts}
             fetching={fetching}
           />
 
@@ -251,7 +296,7 @@ export default function App() {
                     ✓ Done! Analyzed {batchPosts.length} posts
                   </motion.div>
                 )}
-                {justFetched && fetchError && (
+                {fetchError && (
                   <motion.div
                     initial={{ opacity: 0, x: 20 }}
                     animate={{ opacity: 1, x: 0 }}
@@ -268,7 +313,7 @@ export default function App() {
                       color: "#ff6b3d",
                     }}
                   >
-                    ⚠ API unavailable — showing mock data
+                    ⚠ {fetchError}
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -287,8 +332,8 @@ export default function App() {
                 >
                   {activeTab === "overview" && (
                     <OverviewTab
-                      posts={allPosts}
-                      batchPosts={batchPosts}
+                      posts={labeledPosts}
+                      batchPosts={labeledBatch}
                       selectedTerms={selectedTerms}
                       justFetched={justFetched}
                       totalAnalyzed={totalAnalyzed}
@@ -300,13 +345,14 @@ export default function App() {
                       setMinCooccurrence={setMinCooccurrence}
                       toxicOnly={toxicOnly}
                       setToxicOnly={setToxicOnly}
+                      threshold={threshold}
                     />
                   )}
                   {activeTab === "compare" && (
-                    <TermComparisonTab posts={allPosts} />
+                    <TermComparisonTab posts={labeledPosts} terms={comparisonTerms} />
                   )}
                   {activeTab === "export" && (
-                    <ExportTab posts={allPosts} />
+                    <ExportTab posts={labeledPosts} />
                   )}
                 </motion.div>
               </AnimatePresence>

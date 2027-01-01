@@ -1,3 +1,4 @@
 # Development-only dependencies
 ruff
 pytest-cov
+httpx
