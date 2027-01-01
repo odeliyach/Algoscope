@@ -70,7 +70,11 @@ def _tokenize(text: str) -> List[str]:
     return tokens
 
 
-def build_cooccurrence_graph(min_cooccurrence: int = 2) -> nx.Graph:
+def build_cooccurrence_graph(
+    min_cooccurrence: int = 2,
+    toxic_only: bool = False,
+    threshold: float = 0.70,
+) -> nx.Graph:
     """
     Build a word co-occurrence graph from all posts in the database.
 
@@ -78,6 +82,10 @@ def build_cooccurrence_graph(min_cooccurrence: int = 2) -> nx.Graph:
     'unalive' tends to appear with 'suicide', 'depression', 'mental'.
     Mapping these clusters reveals semantic neighborhoods of evasive language
     that a simple keyword list would miss.
+
+    WHY threshold here: a stored label reflects whatever threshold was set when
+    the post was fetched. Comparing the stored score instead keeps the graph
+    consistent with the slider and with the rest of the dashboard.
     """
     posts = get_recent_posts(limit=10_000_000)
 
@@ -87,8 +95,11 @@ def build_cooccurrence_graph(min_cooccurrence: int = 2) -> nx.Graph:
 
     for row in posts:
         text = (row.get("text") or "").strip()
-        label = (row.get("label") or "non-toxic").lower()
-        if not text:
+        is_toxic = (row.get("score") or 0.0) >= threshold
+        # WHY filter posts, not finished nodes: "toxic posts only" should count
+        # words and links inside toxic posts. Hiding nodes afterwards kept
+        # edges that came entirely from harmless posts.
+        if not text or (toxic_only and not is_toxic):
             continue
         tokens = _tokenize(text)
         if not tokens:
@@ -99,7 +110,7 @@ def build_cooccurrence_graph(min_cooccurrence: int = 2) -> nx.Graph:
 
         for w in unique_words:
             word_counts[w] = word_counts.get(w, 0) + 1
-            if label == "toxic":
+            if is_toxic:
                 toxic_word_counts[w] = toxic_word_counts.get(w, 0) + 1
 
         for w1, w2 in combinations(sorted(unique_words), 2):
@@ -145,6 +156,8 @@ def build_cooccurrence_graph(min_cooccurrence: int = 2) -> nx.Graph:
             reverse=True,
         )[:30]
         G = G.subgraph({n[0] for n in top_nodes}).copy()
+        # The cut can drop a word's only neighbour and leave it floating.
+        G.remove_nodes_from(list(nx.isolates(G)))
 
     return G
 

@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { X } from "lucide-react";
-import { ALGOSPEAK_TERMS, Post, nodeColor } from "./mockData";
+import { ALGOSPEAK_TERMS, Post, matchesTerm, nodeColor } from "./mockData";
 
 interface SidebarProps {
   open: boolean;
@@ -53,18 +53,22 @@ export function Sidebar({
   const addCustom = () => {
     const t = customInput.trim().toLowerCase();
     if (!t) return;
-    if (!customTerms.includes(t)) setCustomTerms(prev => [...prev, t]);
+    if (!customTerms.includes(t) && !ALGOSPEAK_TERMS.includes(t)) setCustomTerms(prev => [...prev, t]);
     if (!selectedTerms.includes(t)) setSelectedTerms([...selectedTerms, t]);
     setCustomInput("");
   };
 
-  // Compute toxic ratio per selected term from posts
-  const termRatio: Record<string, number> = {};
-  for (const term of selectedTerms) {
-    const matching = posts.filter(p => p.query_term === term || p.text.toLowerCase().includes(term));
-    if (matching.length === 0) { termRatio[term] = Math.random() * 0.8; continue; }
-    termRatio[term] = matching.filter(p => p.label === "toxic").length / matching.length;
-  }
+  // Toxic ratio per selected term, or null when no stored post has the term.
+  const termRatio = useMemo(() => {
+    const ratios: Record<string, number | null> = {};
+    for (const term of selectedTerms) {
+      const matching = posts.filter(p => matchesTerm(p, term));
+      ratios[term] = matching.length
+        ? matching.filter(p => p.label === "toxic").length / matching.length
+        : null;
+    }
+    return ratios;
+  }, [posts, selectedTerms]);
 
   return (
     <AnimatePresence>
@@ -91,8 +95,8 @@ export function Sidebar({
           <SectionLabel>Tracked terms</SectionLabel>
           <div style={{ display: "flex", flexDirection: "column", gap: 4, flexShrink: 0 }}>
             {selectedTerms.slice(0, 6).map(term => {
-              const pct = Math.round((termRatio[term] ?? 0) * 100);
-              const color = nodeColor(termRatio[term] ?? 0);
+              const ratio = termRatio[term] ?? null;
+              const color = ratio === null ? "#3a4060" : nodeColor(ratio);
               return (
                 <motion.div
                   key={term}
@@ -112,7 +116,9 @@ export function Sidebar({
                     <div style={{ width: 8, height: 8, borderRadius: "50%", background: color, flexShrink: 0 }} />
                     <span style={{ fontSize: "0.78rem", color: "#c8cce0" }}>{term}</span>
                   </div>
-                  <span style={{ fontSize: "0.68rem", color: "#3a4060" }}>{pct}%</span>
+                  <span style={{ fontSize: "0.68rem", color: "#3a4060" }}>
+                    {ratio === null ? "no data" : `${Math.round(ratio * 100)}%`}
+                  </span>
                 </motion.div>
               );
             })}

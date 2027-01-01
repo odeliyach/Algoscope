@@ -20,7 +20,7 @@ from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 from app.database import get_post_count, get_recent_posts, save_post, seed_if_empty
@@ -56,7 +56,7 @@ def _background_init() -> None:
     try:
         classifier = ToxicityClassifier()
         classifier._load_model()
-        logger.info("ToxicityClassifier ready")
+        logger.info("ToxicityClassifier ready: %s", classifier.is_ready)
     except Exception as exc:
         logger.warning("Model load failed — predictions will return defaults: %s", exc)
         classifier = None
@@ -106,7 +106,9 @@ class PredictResponse(BaseModel):
 
 class FetchRequest(BaseModel):
     queries: list[str] = ALGOSPEAK_QUERIES
-    limit: int = 25
+    # WHY a cap: the whole batch goes through the model in one forward pass,
+    # so an unbounded limit would mean unbounded memory.
+    limit: int = Field(default=25, ge=1, le=100)
     threshold: float = 0.70
 
 
@@ -161,7 +163,9 @@ def fetch_and_analyze(request: FetchRequest) -> dict[str, Any]:
     """
     Fetch posts from Bluesky, run batch inference, save to DB, return results.
     """
-    if classifier is None:
+    # WHY is_ready and not just "is None": the object exists for the whole
+    # download, so a None check alone let requests through with no model.
+    if classifier is None or not classifier.is_ready:
         return {"posts": [], "fetch_time": 0.0, "infer_time": 0.0, "count": 0,
                 "message": "Model not loaded yet, please try again in a moment."}
 
@@ -171,14 +175,14 @@ def fetch_and_analyze(request: FetchRequest) -> dict[str, Any]:
     )
 
     t0 = time.time()
-    posts_text = fetch_posts(
+    fetched = fetch_posts(
         query=request.queries[0] if request.queries else "unalive",
         limit=request.limit,
         queries=request.queries or None,
     )
     fetch_time = time.time() - t0
 
-    if not posts_text:
+    if not fetched:
         return {
             "posts": [],
             "fetch_time": fetch_time,
@@ -187,33 +191,32 @@ def fetch_and_analyze(request: FetchRequest) -> dict[str, Any]:
             "message": "No posts fetched. Check Bluesky credentials or try again.",
         }
 
-    texts_only = [text for text, _ts in posts_text]
-    timestamps = [ts for _text, ts in posts_text]
-
     t1 = time.time()
-    predictions = classifier.predict_batch(texts_only)
+    predictions = classifier.predict_batch([post.text for post in fetched])
     infer_time = time.time() - t1
 
-    batch_ts_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
-    result_posts: list[dict[str, Any]] = []
+    if not predictions:
+        return {
+            "posts": [],
+            "fetch_time": fetch_time,
+            "infer_time": infer_time,
+            "count": 0,
+            "message": "The model failed to classify these posts. Check the server logs.",
+        }
 
-    for i, (text, post_ts, pred) in enumerate(zip(texts_only, timestamps, predictions)):
-        score = float(pred.get("score", 0.0) or 0.0)
-        label = "toxic" if score >= request.threshold else "non-toxic"
-        matched_term = next(
-            (t for t in request.queries if t and t.lower() in text.lower()),
-            request.queries[0] if request.queries else "",
+    # WHY return the stored rows: they carry the real database ids. Made-up ids
+    # meant the frontend could not recognise a post it had already loaded.
+    result_posts = [
+        save_post(
+            text=post.text,
+            label="toxic" if pred["score"] >= request.threshold else "non-toxic",
+            score=pred["score"],
+            platform="bluesky",
+            query_term=post.query,
+            created_at=post.created_at,
         )
-        save_post(text=text, label=label, score=score, platform="bluesky", query_term=matched_term)
-        result_posts.append({
-            "id": int(time.time() * 1000) + i,
-            "text": text,
-            "label": label,
-            "score": score,
-            "platform": "bluesky",
-            "created_at": post_ts or batch_ts_iso,
-            "query_term": matched_term,
-        })
+        for post, pred in zip(fetched, predictions)
+    ]
 
     logger.info(
         "fetch-and-analyze: %d posts, fetch=%.2fs infer=%.2fs",
@@ -232,17 +235,18 @@ def fetch_and_analyze(request: FetchRequest) -> dict[str, Any]:
 def graph_data(
     min_cooccurrence: int = Query(default=2, ge=1, le=20),
     toxic_only: bool = Query(default=False),
+    threshold: float = Query(default=0.70, ge=0, le=1),
 ) -> dict[str, Any]:
     """Return co-occurrence graph as JSON nodes + edges."""
-    graph = build_cooccurrence_graph(min_cooccurrence=min_cooccurrence)
+    graph = build_cooccurrence_graph(
+        min_cooccurrence=min_cooccurrence, toxic_only=toxic_only, threshold=threshold
+    )
 
     nodes = []
     for node, data in graph.nodes(data=True):
         count = int(data.get("count", 1) or 1)
         toxic_count = int(data.get("toxic_count", 0) or 0)
         toxic_ratio = toxic_count / count if count else 0.0
-        if toxic_only and toxic_count == 0:
-            continue
         nodes.append({
             "id": node,
             "count": count,

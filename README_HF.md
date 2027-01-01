@@ -77,7 +77,7 @@ AlgoScope is a live dashboard that catches them anyway. It ingests posts from th
                                                │
                           ┌────────────────────▼──────────────────────┐
                           │              database.py                  │
-                          │   SQLite · URI-keyed deduplication        │
+                          │   SQLite · text-keyed deduplication       │
                           └────────────────────┬──────────────────────┘
                                                │
               ┌────────────────────────────────▼────────────────────────────┐

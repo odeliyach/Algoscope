@@ -5,7 +5,7 @@ Bluesky post ingestion via the atproto library.
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
-from typing import Any, Iterable, Optional, Set
+from typing import Any, Iterable, NamedTuple, Optional, Set
 import logging
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,8 @@ ALGOSPEAK_QUERIES: list[str] = [
 # multiple network round trips, while the resulting session stays valid
 # for many minutes to hours.
 _client = None
+
+FETCH_TIMEOUT_SECONDS = 30
 
 
 def get_client():
@@ -102,7 +104,15 @@ def preprocess_text(text: str) -> str:
     return text
 
 
-def _dedupe_texts(texts: Iterable[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
+class FetchedPost(NamedTuple):
+    """A cleaned post, when it was written, and the search term that found it."""
+
+    text: str
+    created_at: str | None
+    query: str
+
+
+def _dedupe_posts(posts: Iterable[FetchedPost]) -> list[FetchedPost]:
     """
     Deduplicate posts while preserving order.
 
@@ -112,18 +122,18 @@ def _dedupe_texts(texts: Iterable[tuple[str, str | None]]) -> list[tuple[str, st
     repeated copies of the same post.
 
     Args:
-        texts: Iterable of text strings (may contain duplicates).
+        posts: Iterable of fetched posts (may contain duplicate texts).
 
     Returns:
-        List of unique strings in original order.
+        List of posts with unique texts, in original order.
     """
     seen: Set[str] = set()
-    result: list[tuple[str, str | None]] = []
-    for text, ts in texts:
-        if text in seen:
+    result: list[FetchedPost] = []
+    for post in posts:
+        if post.text in seen:
             continue
-        seen.add(text)
-        result.append((text, ts))
+        seen.add(post.text)
+        result.append(post)
     return result
 
 
@@ -131,7 +141,7 @@ def fetch_posts(
     query: str,
     limit: int = 50,
     queries: Optional[list[str]] = None,
-) -> list[tuple[str, str | None]]:
+) -> list[FetchedPost]:
     """
     Search Bluesky for posts and return their text content.
 
@@ -145,10 +155,10 @@ def fetch_posts(
         queries: Optional list of terms to fan out across.
 
     Returns:
-        Deduplicated list of preprocessed post texts.
+        Deduplicated list of preprocessed posts.
         Returns empty list on any error (credentials, network, API).
     """
-    all_texts: list[str] = []
+    all_posts: list[FetchedPost] = []
 
     def _worker() -> None:
         """
@@ -192,9 +202,12 @@ def fetch_posts(
                     if not cleaned:
                         continue
                     post_ts = getattr(post.record, "created_at", None)
-                    all_texts.append((cleaned, post_ts))
+                    # WHY keep q: Bluesky also matches hashtags and links that
+                    # preprocessing removes, so the term cannot always be
+                    # recovered from the text afterwards.
+                    all_posts.append(FetchedPost(cleaned, post_ts, q))
 
-            logger.info("Fetched %d posts before deduplication", len(all_texts))
+            logger.info("Fetched %d posts before deduplication", len(all_posts))
 
         except Exception as exc:
             # WHY reset client: if auth expired the next fetch should
@@ -204,15 +217,20 @@ def fetch_posts(
             _client = None
 
     try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(_worker)
-            try:
-                future.result(timeout=30)
-            except TimeoutError:
-                logger.warning("Bluesky fetch timed out after 30s")
-                future.cancel()
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(_worker)
+        try:
+            future.result(timeout=FETCH_TIMEOUT_SECONDS)
+        except TimeoutError:
+            logger.warning("Bluesky fetch timed out after %ss", FETCH_TIMEOUT_SECONDS)
+        finally:
+            # WHY not `with ThreadPoolExecutor()`: leaving the with-block waits
+            # for the worker to finish, so a hung API call would still block the
+            # request and the timeout above would do nothing.
+            executor.shutdown(wait=False, cancel_futures=True)
 
-        deduped = _dedupe_texts(all_texts)
+        # WHY list(): after a timeout the worker may still be appending.
+        deduped = _dedupe_posts(list(all_posts))
         logger.info("Returning %d posts after deduplication", len(deduped))
         return deduped
 

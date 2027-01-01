@@ -38,22 +38,35 @@ export interface GraphEdge {
 // ── Real API client functions ──────────────────────────────────────────────────
 
 /**
- * Fetch recent classified posts from the database.
+ * Does this post belong to a term?
+ * WHY whole words: a plain includes() counted "suspect" as "sus" and
+ * "database" as "based", which skewed the per-term toxicity numbers.
+ */
+export function matchesTerm(post: Post, term: string): boolean {
+  if (post.query_term === term) return true;
+  // Escape regex characters, because custom terms are free text.
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<!\\w)${escaped}(?!\\w)`, "i").test(post.text);
+}
+
+/**
+ * Fetch recent classified posts from the database, plus the total stored.
  * Called on mount to populate initial dashboard state.
  */
-export async function apiFetchPosts(limit = 100): Promise<Post[]> {
+export async function apiFetchPosts(limit = 100): Promise<{ posts: Post[]; total: number }> {
   const res = await fetch(`${API_BASE}/posts?limit=${limit}`);
   if (!res.ok) throw new Error(`/posts failed: ${res.status}`);
   const data = await res.json();
   // Normalize: API returns id as number, mock uses string — cast to keep
   // downstream components happy with either.
-  return (data.posts as Post[]).map(p => ({
+  const posts = (data.posts as Post[]).map(p => ({
     ...p,
     id: p.id ?? 0,
     query_term: p.query_term ?? "",
     created_at: p.created_at ?? "",
-    label: p.label === "toxic" ? "toxic" : "non-toxic",
+    label: p.label === "toxic" ? "toxic" as const : "non-toxic" as const,
   }));
+  return { posts, total: data.total };
 }
 
 /**
@@ -89,7 +102,7 @@ export async function apiFetchAndAnalyze(
     id: p.id ?? 0,
     query_term: p.query_term ?? "",
     created_at: p.created_at ?? "",
-    label: p.label === "toxic" ? "toxic" : "non-toxic",
+    label: p.label === "toxic" ? "toxic" as const : "non-toxic" as const,
   }));
   return {
     posts,
@@ -107,9 +120,10 @@ export async function apiFetchAndAnalyze(
 export async function apiGetGraphData(
   minCooccurrence: number,
   toxicOnly: boolean,
+  threshold: number,
 ): Promise<{ nodes: GraphNode[]; edges: GraphEdge[] }> {
   const res = await fetch(
-    `${API_BASE}/graph-data?min_cooccurrence=${minCooccurrence}&toxic_only=${toxicOnly}`
+    `${API_BASE}/graph-data?min_cooccurrence=${minCooccurrence}&toxic_only=${toxicOnly}&threshold=${threshold}`
   );
   if (!res.ok) throw new Error(`/graph-data failed: ${res.status}`);
   const data = await res.json();
@@ -126,7 +140,7 @@ export async function apiGetGraphData(
 }
 
 // ── Mock data (kept for local dev / offline fallback) ─────────────────────────
-// These are only used if the API is unreachable. They are never sent to the
+// These are only used in development, if the API is unreachable. They are never sent to the
 // backend — no secrets here.
 
 const MOCK_TEMPLATES = [

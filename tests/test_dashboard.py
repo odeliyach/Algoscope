@@ -20,6 +20,9 @@ def test_dashboard_imports(monkeypatch) -> None:
         def __init__(self) -> None:
             pass
 
+        def _load_model(self) -> None:
+            pass
+
         def predict(self, text: str) -> dict:
             return self._get_default_response()
 
